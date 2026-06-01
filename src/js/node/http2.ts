@@ -4417,15 +4417,9 @@ class ClientHttp2Session extends Http2Session {
     // servername - the connection itself still goes to the URL host.
     const authorityHost =
       typeof options?.servername === "string" && options.servername !== "" ? options.servername : host;
-    // Only include port if non-default (RFC 7540: omit default ports 443 for https, 80 for http)
-    const isDefaultPort = (protocol === "https:" && port === 443) || (protocol === "http:" && port === 80);
-    if (isDefaultPort) {
-      // IPv6 literals need brackets even without port (e.g., [::1])
-      const needsBrackets =
-        StringPrototypeIncludes.$call(authorityHost, ":") && !StringPrototypeStartsWith.$call(authorityHost, "[");
-      this.#authority = needsBrackets ? `[${authorityHost}]` : authorityHost;
-    } else {
-      // IPv6 literals need brackets when appending port (e.g., [::1]:8080)
+    // node always includes the port: session[kAuthority] = `${servername || host}:${port}`.
+    {
+      // IPv6 literals need brackets when appending the port (e.g., [::1]:8080)
       const needsBrackets =
         StringPrototypeIncludes.$call(authorityHost, ":") && !StringPrototypeStartsWith.$call(authorityHost, "[");
       this.#authority = needsBrackets ? `[${authorityHost}]:${port}` : `${authorityHost}:${port}`;
@@ -4673,6 +4667,9 @@ class ClientHttp2Session extends Http2Session {
         throw $ERR_INVALID_ARG_VALUE("headers[http2.neverIndex]", sensitives);
       }
       const sensitiveNames = buildSensitiveNames(headers, sensitives);
+      // node keeps the never-index list visible on the request's sentHeaders (symbol keys are
+      // not iterated by the wire-encoding path, so re-attaching is safe).
+      if (sensitives !== undefined) headers[sensitiveHeaders] = sensitives;
       const url = this.#url;
 
       // RFC 9113 §8.5: CONNECT must carry an explicit :authority and no :scheme/:path — validated
