@@ -4393,11 +4393,13 @@ class ClientHttp2Session extends Http2Session {
     const isDefaultPort = (protocol === "https:" && port === 443) || (protocol === "http:" && port === 80);
     if (isDefaultPort) {
       // IPv6 literals need brackets even without port (e.g., [::1])
-      const needsBrackets = StringPrototypeIncludes.$call(authorityHost, ":") && !StringPrototypeStartsWith.$call(authorityHost, "[");
+      const needsBrackets =
+        StringPrototypeIncludes.$call(authorityHost, ":") && !StringPrototypeStartsWith.$call(authorityHost, "[");
       this.#authority = needsBrackets ? `[${authorityHost}]` : authorityHost;
     } else {
       // IPv6 literals need brackets when appending port (e.g., [::1]:8080)
-      const needsBrackets = StringPrototypeIncludes.$call(authorityHost, ":") && !StringPrototypeStartsWith.$call(authorityHost, "[");
+      const needsBrackets =
+        StringPrototypeIncludes.$call(authorityHost, ":") && !StringPrototypeStartsWith.$call(authorityHost, "[");
       this.#authority = needsBrackets ? `[${authorityHost}]:${port}` : `${authorityHost}:${port}`;
     }
 
