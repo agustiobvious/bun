@@ -4266,6 +4266,7 @@ class ClientHttp2Session extends Http2Session {
     return this;
   }
   ping(payload, callback) {
+    if (this.destroyed) throw $ERR_HTTP2_INVALID_SESSION();
     if (typeof payload === "function") {
       callback = payload;
       payload = Buffer.alloc(8);
@@ -4298,6 +4299,7 @@ class ClientHttp2Session extends Http2Session {
     return true;
   }
   goaway(errorCode, lastStreamId, opaqueData) {
+    if (this.destroyed) throw $ERR_HTTP2_INVALID_SESSION();
     return this.#parser?.goaway(errorCode, lastStreamId, opaqueData);
   }
 
@@ -4319,6 +4321,7 @@ class ClientHttp2Session extends Http2Session {
   }
 
   settings(settings: Settings, callback?) {
+    if (this.destroyed) throw $ERR_HTTP2_INVALID_SESSION();
     if (callback !== undefined && typeof callback !== "function") {
       throw $ERR_INVALID_ARG_TYPE("callback", "function", callback);
     }
@@ -4380,17 +4383,22 @@ class ClientHttp2Session extends Http2Session {
       host = url.host;
     }
 
-    // Store computed authority like Node.js does (session[kAuthority] = `${host}:${port}`)
+    // Store computed authority like Node.js does (session[kAuthority] = `${host}:${port}`).
+    // node derives the default authority from the TLS servername when one is configured (the
+    // SNI the client presents), falling back to the URL host. Only the *authority* uses the
+    // servername - the connection itself still goes to the URL host.
+    const authorityHost =
+      typeof options?.servername === "string" && options.servername !== "" ? options.servername : host;
     // Only include port if non-default (RFC 7540: omit default ports 443 for https, 80 for http)
     const isDefaultPort = (protocol === "https:" && port === 443) || (protocol === "http:" && port === 80);
     if (isDefaultPort) {
       // IPv6 literals need brackets even without port (e.g., [::1])
-      const needsBrackets = StringPrototypeIncludes.$call(host, ":") && !StringPrototypeStartsWith.$call(host, "[");
-      this.#authority = needsBrackets ? `[${host}]` : host;
+      const needsBrackets = StringPrototypeIncludes.$call(authorityHost, ":") && !StringPrototypeStartsWith.$call(authorityHost, "[");
+      this.#authority = needsBrackets ? `[${authorityHost}]` : authorityHost;
     } else {
       // IPv6 literals need brackets when appending port (e.g., [::1]:8080)
-      const needsBrackets = StringPrototypeIncludes.$call(host, ":") && !StringPrototypeStartsWith.$call(host, "[");
-      this.#authority = needsBrackets ? `[${host}]:${port}` : `${host}:${port}`;
+      const needsBrackets = StringPrototypeIncludes.$call(authorityHost, ":") && !StringPrototypeStartsWith.$call(authorityHost, "[");
+      this.#authority = needsBrackets ? `[${authorityHost}]:${port}` : `${authorityHost}:${port}`;
     }
 
     function onConnect() {
@@ -4505,8 +4513,18 @@ class ClientHttp2Session extends Http2Session {
     }
     const parser = this.#parser;
     if (parser) {
-      // node cancels streams still open when their session is destroyed (CANCEL stream error,
-      // or the session error when one was provided).
+      // node cancels streams still open when their session is destroyed: each gets
+      // ERR_HTTP2_STREAM_CANCEL (or the session error when one was provided), with the CANCEL
+      // rst code.
+      if (this[kSessionDestroyError] == null && error == null) {
+        // ERR_HTTP2_STREAM_CANCEL is not in the native error-code registry (the registry is
+        // positional and shared across Rust/C++/the JS bundle, so additions need a coordinated
+        // regeneration); construct the node-shaped error directly.
+        const cancelError = new Error("The pending stream has been canceled");
+        cancelError.name = "Error";
+        cancelError.code = "ERR_HTTP2_STREAM_CANCEL";
+        this[kSessionDestroyError] = cancelError;
+      }
       parser.emitErrorToAllStreams(code !== undefined ? code : constants.NGHTTP2_CANCEL);
       parser.detach();
     }
@@ -4523,7 +4541,12 @@ class ClientHttp2Session extends Http2Session {
 
   request(headers: any, options?: any) {
     try {
-      if (this.destroyed || this.closed) {
+      // node: a destroyed session reports INVALID_SESSION; a closed (GOAWAY) one reports
+      // INVALID_STREAM via the stream-creation path.
+      if (this.destroyed) {
+        throw $ERR_HTTP2_INVALID_SESSION();
+      }
+      if (this.closed) {
         throw $ERR_HTTP2_INVALID_STREAM();
       }
 
@@ -5422,6 +5445,20 @@ export default {
   Http2ServerResponse,
   connect,
   ClientHttp2Session,
+  // Internals consumed by the ported node test suite through the --expose-internals shim in
+  // test common (require('internal/http2/core') etc.). Symbol.for-keyed so the public module
+  // shape stays identical to node's.
+  [Symbol.for("::bunhttp2internals::")]: {
+    core: {
+      Http2Session,
+      ServerHttp2Session,
+      ClientHttp2Session,
+      Http2Stream,
+      ServerHttp2Stream,
+      ClientHttp2Stream,
+    },
+    util: {},
+  },
 };
 
 hideFromStack([
