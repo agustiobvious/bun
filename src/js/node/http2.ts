@@ -2167,10 +2167,11 @@ class Http2Stream extends Duplex {
 
   get state() {
     const session = this[bunHTTP2Session];
-    if (session) {
-      return session[bunHTTP2Native]?.getStreamState(this.#id);
+    if (session && !session.destroyed) {
+      return session[bunHTTP2Native]?.getStreamState(this.#id) ?? {};
     }
-    return constants.NGHTTP2_STREAM_STATE_CLOSED;
+    // node reports an empty object once the stream's session has been destroyed.
+    return {};
   }
 
   priority(_options) {
@@ -2183,6 +2184,9 @@ class Http2Stream extends Duplex {
         "DeprecationWarning",
         "DEP0194",
       );
+    }
+    if (this.destroyed || this.session === undefined) {
+      throw $ERR_HTTP2_INVALID_STREAM();
     }
     return true;
   }
@@ -2200,7 +2204,10 @@ class Http2Stream extends Duplex {
   }
 
   get session() {
-    return this[bunHTTP2Session];
+    // node detaches the session reference once the session has been destroyed.
+    const session = this[bunHTTP2Session];
+    if (session == null || session.destroyed) return undefined;
+    return session;
   }
 
   get pushAllowed() {
@@ -2636,6 +2643,12 @@ class ServerHttp2Stream extends Http2Stream {
       callback = options;
       options = undefined;
     }
+    {
+      const session = this[bunHTTP2Session];
+      if (session == null || session.destroyed) {
+        throw $ERR_HTTP2_PUSH_DISABLED();
+      }
+    }
     if (typeof callback !== "function") {
       throw $ERR_INVALID_ARG_TYPE("callback", "function", callback);
     }
@@ -2786,7 +2799,7 @@ class ServerHttp2Stream extends Http2Stream {
     }
   }
   additionalHeaders(headers) {
-    if (this.destroyed || this.closed) {
+    if (this.destroyed || this.closed || this.session === undefined) {
       throw $ERR_HTTP2_INVALID_STREAM();
     }
 
@@ -2850,7 +2863,7 @@ class ServerHttp2Stream extends Http2Stream {
     session[bunHTTP2Native]?.request(this.id, undefined, headers, sensitiveNames);
   }
   respond(headers: any, options?: any) {
-    if (this.destroyed) {
+    if (this.destroyed || this.session === undefined) {
       throw $ERR_HTTP2_INVALID_STREAM();
     }
 
@@ -3108,6 +3121,26 @@ function stripInvalidWhitespaceFields(rawheaders: string[]): string[] {
 // Build the never-index name map handed to the native encoder. Mirrors nghttp2's behavior:
 // the user's sensitive-headers list matches case-insensitively, and `authorization` (always)
 // plus short `cookie` values (< 20 chars) are never indexed even when not listed.
+
+// node validates header constraints in JS before anything reaches the native encoder, so a
+// throwing request leaves no partial state in the shared HPACK table. Mirror the single-value
+// rule here: duplicated single-value fields (across case variants) and multi-element arrays for
+// them throw before encoding starts.
+function assertSingleValueHeaders(headers) {
+  let seen = null;
+  const keys = Object.keys(headers);
+  for (let i = 0; i < keys.length; i++) {
+    const lower = keys[i].toLowerCase();
+    if (!kSingleValueHeaders.has(lower)) continue;
+    const value = headers[keys[i]];
+    if (($isArray(value) && value.length > 1) || (seen !== null && seen.has(lower))) {
+      throw $ERR_HTTP2_HEADER_SINGLE_VALUE(`Header field "${lower}" must only have a single value`);
+    }
+    if (seen === null) seen = new SafeSet();
+    seen.add(lower);
+  }
+}
+
 function buildSensitiveNames(headers, sensitives) {
   const map = {};
   if (sensitives) {
@@ -4667,6 +4700,9 @@ class ClientHttp2Session extends Http2Session {
         throw $ERR_INVALID_ARG_VALUE("headers[http2.neverIndex]", sensitives);
       }
       const sensitiveNames = buildSensitiveNames(headers, sensitives);
+      // Validate single-value constraints before anything is encoded (a mid-encode throw would
+      // desync the shared HPACK table from the peer).
+      assertSingleValueHeaders(headers);
       // node keeps the never-index list visible on the request's sentHeaders (symbol keys are
       // not iterated by the wire-encoding path, so re-attaching is safe).
       if (sensitives !== undefined) headers[sensitiveHeaders] = sensitives;
