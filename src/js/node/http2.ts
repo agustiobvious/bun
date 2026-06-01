@@ -2117,16 +2117,11 @@ class Http2Stream extends Duplex {
       headers = { ...headers };
     }
     const sensitives = headers[sensitiveHeaders];
-    const sensitiveNames = {};
-    delete headers[sensitiveHeaders];
-    if (sensitives) {
-      if (!$isJSArray(sensitives)) {
-        throw $ERR_INVALID_ARG_VALUE("headers[http2.neverIndex]", sensitives);
-      }
-      for (let i = 0; i < sensitives.length; i++) {
-        sensitiveNames[sensitives[i]] = true;
-      }
+    if (sensitives !== undefined && !$isArray(sensitives)) {
+      throw $ERR_INVALID_ARG_VALUE("headers[http2.neverIndex]", sensitives);
     }
+    delete headers[sensitiveHeaders];
+    const sensitiveNames = buildSensitiveNames(headers, sensitives);
     // RFC 9113 §8.1 doesn't explicitly forbid an empty trailer HEADERS frame,
     // but strict peer implementations (nghttp2, used by curl and Node) reject
     // a zero-length HPACK block as a callback failure. When the user passes an
@@ -2662,15 +2657,10 @@ class ServerHttp2Stream extends Http2Stream {
     assertNoConnectionHeaders(headers);
     const sensitives = headers[sensitiveHeaders];
     delete headers[sensitiveHeaders];
-    const sensitiveNames = {};
-    if (sensitives) {
-      if (!$isArray(sensitives)) {
-        throw $ERR_INVALID_ARG_VALUE("headers[http2.neverIndex]", sensitives);
-      }
-      for (let i = 0; i < sensitives.length; i++) {
-        sensitiveNames[sensitives[i]] = true;
-      }
+    if (sensitives !== undefined && !$isArray(sensitives)) {
+      throw $ERR_INVALID_ARG_VALUE("headers[http2.neverIndex]", sensitives);
     }
+    const sensitiveNames = buildSensitiveNames(headers, sensitives);
     // A PUSH_PROMISE carries a request; default the method/path/scheme/authority like node does.
     const parentRequestHeaders = this[kRequestHeaders] || this[bunHTTP2Headers];
     if (headers[HTTP2_HEADER_METHOD] === undefined) headers[HTTP2_HEADER_METHOD] = "GET";
@@ -2823,15 +2813,10 @@ class ServerHttp2Stream extends Http2Stream {
 
     const sensitives = headers[sensitiveHeaders];
     delete headers[sensitiveHeaders];
-    const sensitiveNames = {};
-    if (sensitives) {
-      if (!$isArray(sensitives)) {
-        throw $ERR_INVALID_ARG_VALUE("headers[http2.neverIndex]", sensitives);
-      }
-      for (let i = 0; i < sensitives.length; i++) {
-        sensitiveNames[sensitives[i]] = true;
-      }
+    if (sensitives !== undefined && !$isArray(sensitives)) {
+      throw $ERR_INVALID_ARG_VALUE("headers[http2.neverIndex]", sensitives);
     }
+    const sensitiveNames = buildSensitiveNames(headers, sensitives);
     let hasStatus = true;
     if (headers[HTTP2_HEADER_STATUS] === undefined) {
       headers[HTTP2_HEADER_STATUS] = 200;
@@ -2934,15 +2919,10 @@ class ServerHttp2Stream extends Http2Stream {
 
     const sensitives = headers[sensitiveHeaders];
     delete headers[sensitiveHeaders];
-    const sensitiveNames = {};
-    if (sensitives) {
-      if (!$isArray(sensitives)) {
-        throw $ERR_INVALID_ARG_VALUE("headers[http2.neverIndex]", sensitives);
-      }
-      for (let i = 0; i < sensitives.length; i++) {
-        sensitiveNames[sensitives[i]] = true;
-      }
+    if (sensitives !== undefined && !$isArray(sensitives)) {
+      throw $ERR_INVALID_ARG_VALUE("headers[http2.neverIndex]", sensitives);
     }
+    const sensitiveNames = buildSensitiveNames(headers, sensitives);
     if (rawHeadersList === null) {
       for (const name in headers) {
         if (headerValueIsUnsendable(headers[name])) {
@@ -3124,6 +3104,25 @@ function stripInvalidWhitespaceFields(rawheaders: string[]): string[] {
   return filtered === null ? rawheaders : filtered;
 }
 //TODO: do this in C++
+
+// Build the never-index name map handed to the native encoder. Mirrors nghttp2's behavior:
+// the user's sensitive-headers list matches case-insensitively, and `authorization` (always)
+// plus short `cookie` values (< 20 chars) are never indexed even when not listed.
+function buildSensitiveNames(headers, sensitives) {
+  const map = {};
+  if (sensitives) {
+    for (let i = 0; i < sensitives.length; i++) {
+      map[String(sensitives[i]).toLowerCase()] = true;
+    }
+  }
+  if (headers != null && typeof headers === "object") {
+    if (headers["authorization"] !== undefined) map["authorization"] = true;
+    const cookie = headers["cookie"];
+    if (typeof cookie === "string" && cookie.length < 20) map["cookie"] = true;
+  }
+  return map;
+}
+
 function toHeaderObject(headers, sensitiveHeadersValue) {
   const obj = { __proto__: null, [sensitiveHeaders]: sensitiveHeadersValue };
   for (let n = 0; n < headers.length; n += 2) {
@@ -3248,6 +3247,11 @@ class ServerHttp2Session extends Http2Session {
   };
   #encrypted: boolean = false;
   #pendingSettingsAck: boolean = true;
+  // Count of SETTINGS frames sent that the peer has not yet ACKed (the initial connection
+  // SETTINGS counts as the first). node destroys the session with
+  // ERR_HTTP2_MAX_PENDING_SETTINGS_ACK when this exceeds maxOutstandingSettings.
+  #pendingSettingsAckCount: number = 1;
+  #maxOutstandingSettings: number = 10;
   #remoteSettings: Settings | null = null;
   #pingCallbacks: Array<[Function, number]> | null = null;
   #strictFieldWhitespaceValidation: boolean = true;
@@ -3380,6 +3384,7 @@ class ServerHttp2Session extends Http2Session {
       if (!self) return;
       self.#localSettings = settings;
       self.#pendingSettingsAck = false;
+      if (self.#pendingSettingsAckCount > 0) self.#pendingSettingsAckCount--;
       self.emit("localSettings", settings);
     },
     remoteSettings(self: ServerHttp2Session, settings: Settings) {
@@ -3566,6 +3571,9 @@ class ServerHttp2Session extends Http2Session {
     const nativeSocket = socket._handle;
     this.#encrypted = socket instanceof TLSSocket;
 
+    if (typeof options?.maxOutstandingSettings === "number" && options.maxOutstandingSettings >= 1) {
+      this.#maxOutstandingSettings = options.maxOutstandingSettings;
+    }
     const advertisedMaxConcurrentStreams = options?.settings?.maxConcurrentStreams ?? options?.maxConcurrentStreams;
     if (typeof advertisedMaxConcurrentStreams === "number") {
       this.#advertisedMaxConcurrentStreams = advertisedMaxConcurrentStreams;
@@ -3740,6 +3748,13 @@ class ServerHttp2Session extends Http2Session {
     if (typeof settings.maxConcurrentStreams === "number") {
       this.#advertisedMaxConcurrentStreams = settings.maxConcurrentStreams;
     }
+    // node: enforce maxOutstandingSettings - the session is destroyed with
+    // ERR_HTTP2_MAX_PENDING_SETTINGS_ACK when too many SETTINGS are un-ACKed.
+    this.#pendingSettingsAckCount++;
+    if (this.#pendingSettingsAckCount > this.#maxOutstandingSettings) {
+      this.destroy($ERR_HTTP2_MAX_PENDING_SETTINGS_ACK(), constants.NGHTTP2_INTERNAL_ERROR);
+      return;
+    }
     this.#pendingSettingsAck = true;
     this.#parser?.settings(settings);
     if (typeof callback === "function") {
@@ -3856,6 +3871,11 @@ class ClientHttp2Session extends Http2Session {
   };
   #encrypted: boolean = false;
   #pendingSettingsAck: boolean = true;
+  // Count of SETTINGS frames sent that the peer has not yet ACKed (the initial connection
+  // SETTINGS counts as the first). node destroys the session with
+  // ERR_HTTP2_MAX_PENDING_SETTINGS_ACK when this exceeds maxOutstandingSettings.
+  #pendingSettingsAckCount: number = 1;
+  #maxOutstandingSettings: number = 10;
   #remoteSettings: Settings | null = null;
   #pingCallbacks: Array<[Function, number]> | null = null;
   // RFC 9113 reserved (pushed) streams the peer may have open at once (node session option).
@@ -4026,6 +4046,7 @@ class ClientHttp2Session extends Http2Session {
       if (!self) return;
       self.#localSettings = settings;
       self.#pendingSettingsAck = false;
+      if (self.#pendingSettingsAckCount > 0) self.#pendingSettingsAckCount--;
       self.emit("localSettings", settings);
     },
     remoteSettings(self: ClientHttp2Session, settings: Settings) {
@@ -4326,6 +4347,13 @@ class ClientHttp2Session extends Http2Session {
       throw $ERR_INVALID_ARG_TYPE("callback", "function", callback);
     }
     validateSettings(settings);
+    // node: when more SETTINGS are submitted than maxOutstandingSettings allows un-ACKed, the
+    // session is destroyed with ERR_HTTP2_MAX_PENDING_SETTINGS_ACK (surfaced via 'error').
+    this.#pendingSettingsAckCount++;
+    if (this.#pendingSettingsAckCount > this.#maxOutstandingSettings) {
+      this.destroy($ERR_HTTP2_MAX_PENDING_SETTINGS_ACK(), constants.NGHTTP2_INTERNAL_ERROR);
+      return;
+    }
     this.#pendingSettingsAck = true;
     this.#parser?.settings(settings);
     if (typeof callback === "function") {
@@ -4414,6 +4442,9 @@ class ClientHttp2Session extends Http2Session {
 
     // h2 with ALPNProtocols
     let socket;
+    if (typeof options?.maxOutstandingSettings === "number" && options.maxOutstandingSettings >= 1) {
+      this.#maxOutstandingSettings = options.maxOutstandingSettings;
+    }
     if (typeof options?.createConnection === "function") {
       socket = options.createConnection(url, options);
       this[bunHTTP2Socket] = socket;
@@ -4638,15 +4669,10 @@ class ClientHttp2Session extends Http2Session {
 
       const sensitives = headers[sensitiveHeaders];
       delete headers[sensitiveHeaders];
-      const sensitiveNames = {};
-      if (sensitives) {
-        if (!$isArray(sensitives)) {
-          throw $ERR_INVALID_ARG_VALUE("headers[http2.neverIndex]", sensitives);
-        }
-        for (let i = 0; i < sensitives.length; i++) {
-          sensitiveNames[sensitives[i]] = true;
-        }
+      if (sensitives !== undefined && !$isArray(sensitives)) {
+        throw $ERR_INVALID_ARG_VALUE("headers[http2.neverIndex]", sensitives);
       }
+      const sensitiveNames = buildSensitiveNames(headers, sensitives);
       const url = this.#url;
 
       // RFC 9113 §8.5: CONNECT must carry an explicit :authority and no :scheme/:path — validated
